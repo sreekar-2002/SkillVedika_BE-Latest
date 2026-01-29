@@ -5,10 +5,15 @@ namespace App\Http\Controllers;
 use App\Models\Enrollment;
 use Illuminate\Http\Request;
 use Illuminate\Support\Facades\Log;
+use App\Models\FooterSetting;
+use Illuminate\Support\Facades\Mail;
 use Carbon\Carbon;
+use Illuminate\Support\Facades\Http;
 
 class EnrollmentController extends Controller
 {
+
+
     // Constants
     private const EMPTY_PLACEHOLDER = '(empty)';
     private const MAX_LIMIT = 100;
@@ -43,9 +48,9 @@ class EnrollmentController extends Controller
 
         $query->where(function ($q) use ($search) {
             $q->where('name', 'like', "%{$search}%")
-              ->orWhere('email', 'like', "%{$search}%")
-              ->orWhere('phone', 'like', "%{$search}%")
-              ->orWhere('message', 'like', "%{$search}%");
+                ->orWhere('email', 'like', "%{$search}%")
+                ->orWhere('phone', 'like', "%{$search}%")
+                ->orWhere('message', 'like', "%{$search}%");
 
             // Search course names: Get course IDs that match the search term
             $matchingCourseIds = \App\Models\Course::where('title', 'like', "%{$search}%")
@@ -56,7 +61,7 @@ class EnrollmentController extends Controller
                 // Search for enrollments where courses JSON array contains any matching course ID
                 foreach ($matchingCourseIds as $courseId) {
                     $q->orWhereJsonContains('courses', (int) $courseId)
-                      ->orWhereJsonContains('courses', (string) $courseId);
+                        ->orWhereJsonContains('courses', (string) $courseId);
                 }
             }
         });
@@ -88,7 +93,7 @@ class EnrollmentController extends Controller
             // Course ID filter - try both int and string representations
             $query->where(function ($q) use ($courseValue) {
                 $q->whereJsonContains('courses', (int) $courseValue)
-                  ->orWhereJsonContains('courses', (string) $courseValue);
+                    ->orWhereJsonContains('courses', (string) $courseValue);
             });
         } else {
             // Course name filter (if needed)
@@ -243,7 +248,7 @@ class EnrollmentController extends Controller
             $itemsOnPage = count($paginator->items());
 
             // CRITICAL: Log the actual item IDs being returned to verify pagination is working
-            $itemIds = array_map(function($item) {
+            $itemIds = array_map(function ($item) {
                 return $item->id ?? 'no-id';
             }, $paginator->items());
             $itemIdsPreview = $this->formatItemIdsPreview($itemIds);
@@ -288,7 +293,6 @@ class EnrollmentController extends Controller
             ]);
 
             return response()->json($response);
-
         } catch (\Throwable $e) {
             Log::error('[EnrollmentController] ERROR', [
                 'message' => $e->getMessage(),
@@ -310,33 +314,169 @@ class EnrollmentController extends Controller
         return Enrollment::findOrFail($id);
     }
 
+
     /**
      * POST /api/enroll (public)
      */
     public function store(Request $request)
     {
-        $data = $request->only([
-            'name',
-            'email',
-            'phone',
-            'courses'
+        /* ---------------------------------
+       1. BASIC VALIDATION
+    --------------------------------- */
+        $page = strtolower((string) $request->input('page', 'form'));
+
+        $sourceMap = [
+            'footer'        => 'Sticky Footer',
+            'contactus'     => 'Contact Us',
+            'course'        => 'Course Page',
+            'demo'          => 'Demo Form',
+            'blog'          => 'Blog',
+            'form'          => 'Form',
+        ];
+
+        $source = $sourceMap[$page] ?? ucfirst($page);
+        $isFooter = $page === 'footer';
+
+
+        $request->validate([
+            'name'    => $isFooter ? 'nullable|string' : 'required|string',
+            'email'   => 'required|email',
+            'phone'   => $isFooter ? 'nullable|string' : 'required|string',
+            'courses' => $isFooter ? 'nullable|array' : 'required|array',
+            'captcha_v3' => 'nullable|string',
         ]);
 
-        // Everything else -> meta
-        $data['meta'] = $request->except([
-            'name',
-            'email',
-            'phone',
-            'courses'
-        ]);
+        /* ---------------------------------
+   3. TRY reCAPTCHA v3 (SAFE MODE)
+--------------------------------- */
+
+        $captchaMeta = [
+            'captcha' => [
+                'enabled' => false,
+                'success' => null,
+                'score'   => null,
+                'action'  => null,
+                'ip'      => $request->ip(),
+            ]
+        ];
+
+        if ($isFooter) {
+            $captchaMeta['captcha']['enabled'] = false;
+        }
+
+        if ($request->filled('captcha_v3')) {
+            try {
+                $response = Http::asForm()->post(
+                    'https://www.google.com/recaptcha/api/siteverify',
+                    [
+                        'secret'   => config('services.recaptcha.v3_secret'),
+                        'response' => $request->captcha_v3,
+                        'remoteip' => $request->ip(),
+                    ]
+                );
+
+                $data = $response->json();
+
+                Log::info('[reCAPTCHA v3 RESULT]', $data);
+
+                $captchaMeta['captcha'] = [
+                    'enabled' => true,
+                    'success' => $data['success'] ?? false,
+                    'score'   => $data['score'] ?? null,
+                    'action'  => $data['action'] ?? null,
+                    'ip'      => $request->ip(),
+                ];
+            } catch (\Throwable $e) {
+                Log::error('[reCAPTCHA v3 ERROR]', [
+                    'error' => $e->getMessage(),
+                ]);
+            }
+        }
+
+
+        /* ---------------------------------
+       6. SAVE ENROLLMENT
+    --------------------------------- */
+        $data = $request->only(['name', 'email', 'phone', 'courses']);
+
+        $data['meta'] = array_merge(
+            $request->except([
+                'name',
+                'email',
+                'phone',
+                'courses',
+                'captcha_v3',
+            ]),
+            [
+                'source'  => $source,
+                'captcha' => $captchaMeta['captcha'],
+            ]
+        );
+
+        if ($isFooter) {
+            $data['name'] = 'Footer Subscriber';
+            $data['phone'] = $data['phone'] ?? 'N/A';
+            $data['courses'] = [];
+        }
+
+        $score = $captchaMeta['captcha']['score'] ?? 1;
+
+        if ($score < 0.1) {
+            $data['status'] = 'New (Low Trust)';
+        }
+
 
         $enrollment = Enrollment::create($data);
 
+
+        /* ---------------------------------
+   SEND EMAIL NOTIFICATION
+--------------------------------- */
+        try {
+            $footerSetting = FooterSetting::latest()->first();
+
+            $supportEmail = data_get($footerSetting, 'contact_details.email');
+
+            Log::info('[Lead Mail] Support Email', ['email' => $supportEmail]);
+
+            if (empty($supportEmail)) {
+                Log::warning('[Lead Mail] Support email missing');
+                return;
+            }
+
+            $courseNames = $this->resolveCourseNames($enrollment->courses);
+            $leadSource  = data_get($enrollment, 'meta.source', 'Form');
+
+            $messageBody =
+                "New Lead Received\n\n" .
+                "Name: {$enrollment->name}\n" .
+                "Email: {$enrollment->email}\n" .
+                "Phone: {$enrollment->phone}\n" .
+                "Courses: {$courseNames}\n" .
+                "Source: {$leadSource}\n" .
+                "Submitted At: {$enrollment->created_at->format('d-m-Y H:i:s')}";
+
+            Mail::raw($messageBody, function ($message) use ($supportEmail) {
+                $message->to($supportEmail)
+                    ->subject('New SkillVedika Lead');
+            });
+        } catch (\Throwable $e) {
+
+            Log::error('[Lead Mail ERROR]', [
+                'message' => $e->getMessage(),
+                'file'    => $e->getFile(),
+                'line'    => $e->getLine(),
+            ]);
+        }
+
+
         return response()->json([
-            'success' => true,
-            'data'    => $enrollment,
+            'success'       => true,
+            'message'       => 'Enrollment submitted successfully',
+            'data'          => $enrollment,
         ], 201);
     }
+
 
     /**
      * PUT /api/leads/{id}/status
@@ -404,7 +544,7 @@ class EnrollmentController extends Controller
 
         return response()->json([
             'success'     => true,
-            'deleted_ids'=> $request->ids,
+            'deleted_ids' => $request->ids,
         ]);
     }
 
@@ -453,5 +593,16 @@ class EnrollmentController extends Controller
                 'error'   => $e->getMessage(),
             ], 500);
         }
+    }
+
+    private function resolveCourseNames($courses): string
+    {
+        if (empty($courses) || !is_array($courses)) {
+            return '—';
+        }
+
+        return \App\Models\Course::whereIn('id', $courses)
+            ->pluck('title')
+            ->implode(', ');
     }
 }
